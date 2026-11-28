@@ -26,8 +26,17 @@ the card's folders of the step's two boxes part of the PASS. --expect-slots also
 second unplugged, the first still in slot 0; and, on a kernel whose slots report `asked` (CPU admission), each box
 asking its profile's voices (Rytm 8, A4 4, Digitakt 8; `voices` and `short` are recorded, not judged).
 
+--generic is for the generic engine (sidecar-firmware `generic-two-box`), which has no voices: each step first proves
+/status says `"engine":"generic"` (a voice-line kernel fails it), voices are never judged (`asked` is ignored even if
+present), the default --words leave out the voice line's render words, and status.log also follows `engine`,
+`usbMode` and `generic`'s hello count. It judges boxes, slots, folders and UIDs only, each as asked: --generic alone
+judges the boxes QEMU shows, /status and the card, as on a generic kernel without box slots yet (S0); add
+--expect-slots once the kernel reports top-level `slots` (box slots, not `proc.slots`; without them that check
+FAILs) and --expect-folders once it keeps per-box folders (with rytm2: the UIDS folders under /.rytm).
+
   sidecar/tools/twobox-gate.py KERNEL OUTDIR [--words "..."] [--steps rytm-a4,a4-rytm,again] [--expect-folders]
-      [--expect-slots]
+      [--expect-slots] [--generic]
+  The generic engine: ... --generic [--expect-slots] [--expect-folders]
   The Digitakt pairs: --steps rytm-dt,dt-rytm,a4-dt,dt-a4,again:dt-a4
   Two Rytms: UIDS=c0ffee01,9f003fa2 ... --steps rytm-rytm2,rytm2-rytm,again:rytm-rytm2 --expect-folders
       (UIDS: the folder names the kernel makes from run-sidecar.sh's RYTM_UID / RYTM2_UID: the low 32 bits in hex, as
@@ -42,11 +51,15 @@ sys.path.insert(0, T)
 from freeport import PortLock, pick, wait_bound
 P = argparse.ArgumentParser()
 P.add_argument("kernel"); P.add_argument("outdir")
-P.add_argument("--words", default="sdport=0 display=0 bench=0 blocklimit=1000")
+P.add_argument("--words", default=None)   # default: VOICE_WORDS, or GENERIC_WORDS with --generic
 P.add_argument("--steps", default="rytm-a4,a4-rytm,again")
 P.add_argument("--expect-folders", action="store_true")
 P.add_argument("--expect-slots", action="store_true")
+P.add_argument("--generic", action="store_true")
 A = P.parse_args()
+VOICE_WORDS, GENERIC_WORDS = "sdport=0 display=0 bench=0 blocklimit=1000", "sdport=0 display=0 bench=0"
+if A.words is None:
+    A.words = GENERIC_WORDS if A.generic else VOICE_WORDS
 HTTP_FIXED = os.environ.get("HTTP_PORT")
 GAP = float(os.environ.get("ATTACH_GAP", "20"))
 HOLD = float(os.environ.get("HOLD", "30"))
@@ -176,6 +189,10 @@ class Step:
                 st = self.status()
                 pick = {k: st.get(k) for k in ("slots", "device", "link", "streaming", "rytmMidi", "usbmidi",
                                                "mirror", "slotFx") if k in st}
+                if A.generic:   # the generic engine's own: which engine, the USB-C mode, the hellos its router saw
+                    pick.update({k: st[k] for k in ("engine", "usbMode") if k in st})
+                    if isinstance(st.get("generic"), dict):
+                        pick["hellos"] = st["generic"].get("hellos")
                 s = json.dumps(pick, sort_keys=True)
                 if s != self.last:
                     self.status_f.write(f"{time.time() - self.t0:.1f} {s}\n"); self.status_f.flush(); self.last = s
@@ -188,9 +205,16 @@ class Step:
         end = time.time() + WEB_WAIT
         while time.time() < end and self.qemu.poll() is None:
             try:
-                self.status(); self.event("web up"); return True
+                st = self.status(); self.event("web up")
             except Exception:
-                time.sleep(2)
+                time.sleep(2); continue
+            if A.generic:   # the precondition of every generic judgement: this kernel is the generic engine
+                self.summary["engine"] = st.get("engine")
+                self.check("/status says engine generic", st.get("engine") == "generic",
+                           f"(engine: {json.dumps(st.get('engine'))})")
+                self.summary["box_slots"] = "slots" in st
+                self.log("box slots in /status:", "reported" if "slots" in st else "not reported (no box slots yet)")
+            return True
         return False
 
     def finish(self):
@@ -240,7 +264,8 @@ class Step:
 
 
     def expect_slots(self, want, why):
-        """--expect-slots: /status `slots` hold want[k] in slot k (None: empty), each held box asking its voices"""
+        """--expect-slots: /status `slots` hold want[k] in slot k (None: empty), each held box asking its voices
+        (--generic: boxes only, never voices)"""
         if not A.expect_slots:
             return
         slots, ok = None, False
@@ -257,6 +282,10 @@ class Step:
             time.sleep(2)
         self.summary.setdefault("slots", []).append([round(time.time() - self.t0, 1), why, slots])
         self.check(f"/status slots {[w or '-' for w in want]} {why}", ok, f"(slots: {json.dumps(slots)})")
+        if A.generic:
+            if slots is None:
+                self.log("no top-level `slots` in /status: this kernel has no box slots (proc.slots are processors)")
+            return
         if ok and any("asked" in s for s in slots):
             asked = {w: slots[k].get("asked") for k, w in enumerate(want) if w}
             self.log("voices:", {w: [slots[k].get("voices"), slots[k].get("asked"), slots[k].get("short")]
