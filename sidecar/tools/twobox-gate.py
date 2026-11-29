@@ -34,6 +34,15 @@ judges the boxes QEMU shows, /status and the card, as on a generic kernel withou
 --expect-slots once the kernel reports top-level `slots` (box slots, not `proc.slots`; without them that check
 FAILs) and --expect-folders once it keeps per-box folders (with rytm2: the UIDS folders under /.rytm).
 
+--qperf MODE checks the Rytm's QUICK PERF knob as its own slot's scene fader (sidecar-firmware core/mod/scene.cpp qperf),
+on the Rytm's link only: before the first boot the card gets /.rytm/learn.txt with "QP MODE" (off, always, muted; none: no
+file, the default MUTED ONLY), so the box setting comes in through the Pi's boot load or the attach read, never set live.
+With both boxes attached (after the second plug, after its replug, and in `again`) the Rytm's stub says a Sidecar mod hello
+whose caps2 has QP_MUTE (2) and sends knob reports F0 7D 52 54 2D 01 0E <pos hi> <lo> <mask lo> <hi> <flags> F7: a sweep
+0..255 with flags 2 (moved, macros playing), then 255..60 with flags 6 (moved, macros muted). Each slot's fader is read with
+/cmd box=S:scene (its UART answer). PASS: the Rytm's slot's fader ends at 16383 after the first sweep only in ALWAYS (else
+0, its fader set to 0 from the console before each check) and at 60*16383/255 after the second in ALWAYS and MUTED ONLY (else unchanged); the other box's fader stays 0.
+
   sidecar/tools/twobox-gate.py KERNEL OUTDIR [--words "..."] [--steps rytm-a4,a4-rytm,again] [--expect-folders]
       [--expect-slots] [--generic]
   The generic engine: ... --generic [--expect-slots] [--expect-folders]
@@ -44,7 +53,7 @@ FAILs) and --expect-folders once it keeps per-box folders (with rytm2: the UIDS 
 Environment: QEMU, CPUS, HTTP_PORT (default: 18118 if free, else a free port) as run-sidecar.sh; ATTACH_GAP (default 20), HOLD (default 30:
 seconds between the events after the second attach), WEB_WAIT (default 300). Kills only the processes it started.
 """
-import argparse, fcntl, json, os, re, shutil, signal, socket, subprocess, sys, tempfile, time, urllib.request
+import argparse, fcntl, json, os, re, shutil, signal, socket, subprocess, sys, tempfile, time, urllib.parse, urllib.request
 
 T = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, T)
@@ -56,6 +65,7 @@ P.add_argument("--steps", default="rytm-a4,a4-rytm,again")
 P.add_argument("--expect-folders", action="store_true")
 P.add_argument("--expect-slots", action="store_true")
 P.add_argument("--generic", action="store_true")
+P.add_argument("--qperf", choices=["off", "always", "muted", "none"], default=None)
 A = P.parse_args()
 VOICE_WORDS, GENERIC_WORDS = "sdport=0 display=0 bench=0 blocklimit=1000", "sdport=0 display=0 bench=0"
 if A.words is None:
@@ -110,7 +120,7 @@ class Step:
         n = sum(1 for e in self.summary["events"] if e[1] == "plug " + box) + 1
         f = open(os.path.join(self.d, f"stublink-{box}{n}.log"), "w")
         self.stubs[box] = subprocess.Popen([sys.executable, os.path.join(T, "stublink.py"), "unix:" + LINKS[box],
-                                            "--hello", str(BOX[box]["hello"])],
+                                            "--hello", str(BOX[box]["hello"]), "--send", LINKS[box] + ".send"],
                                            stdout=f, stderr=subprocess.STDOUT, start_new_session=True)
         self.event("plug " + box)
 
@@ -263,6 +273,74 @@ class Step:
         json.dump(self.summary, open(os.path.join(self.d, "summary.json"), "w"), indent=1)
 
 
+    # --qperf: the Rytm mod's knob on the Rytm's link, each slot's fader read back
+    def send_midi(self, box, lines):
+        f = LINKS[box] + ".send"
+        open(f + ".tmp", "w").write("\n".join(lines) + "\n"); os.rename(f + ".tmp", f)
+        for _ in range(100):
+            if not os.path.exists(f):
+                break
+            time.sleep(0.1)
+
+    def cmd(self, c):
+        r = urllib.request.Request(f"http://127.0.0.1:{self.http}/cmd?c=" + urllib.parse.quote(c, safe=""),
+                                   headers={"Host": "10.0.2.15", "Origin": "http://10.0.2.15"})
+        urllib.request.urlopen(r, timeout=5).read()
+
+    def fader(self, s):
+        """slot s's scene fader (target, played) from its `scene` console answer in the UART log; None: no answer"""
+        u = os.path.join(self.d, "uart.log")
+        before = os.path.getsize(u)
+        self.cmd(f"box={s}:scene")
+        for _ in range(30):
+            time.sleep(0.2)
+            with open(u, errors="replace") as f:
+                f.seek(before); t = f.read()
+            m = re.search(r"scene: A -?\d+ B -?\d+ fader (\d+) \((-?\d+) played\)", t)
+            if m:
+                return int(m.group(1)), int(m.group(2))
+            m = re.search(r"box=\S*: (no box[^\n]*)", t)
+        return None
+
+    def qperf_check(self, why):
+        if not A.qperf:
+            return
+        rytm = self.boxes.index("rytm") if "rytm" in self.boxes else None
+        try:
+            slots = self.status().get("slots") or []
+            rs = next((k for k, x in enumerate(slots) if "rytm" in (x.get("box") or "").lower()), None)
+        except Exception:
+            slots, rs = [], None
+        self.check(f"qperf: the Rytm holds a slot {why}", rs is not None, f"(slots: {json.dumps(slots)})")
+        if rs is None:
+            return
+        other = 1 - rs
+        mode = "muted" if A.qperf == "none" else A.qperf
+        hello = "f07d5254350100280102f7"   # the mod's hello: caps 1, caps2 kCaps2QpMute (core/ui/remote.cpp kHello)
+        rep = lambda pos, fl: f"f07d52542d010e{pos >> 7:02x}{pos & 0x7f:02x}0000{fl:02x}f7"
+        self.send_midi("rytm", [hello, "sleep 1"]); time.sleep(1)
+        self.cmd(f"box={rs}:scene=fader:0"); time.sleep(1)   # (an earlier check's position: the Rytm's slot from 0 again)
+        f0 = (self.fader(rs), self.fader(other))
+        self.log("qperf faders before (rytm slot, other slot):", f0)
+        self.send_midi("rytm", sum(([rep(p, 2), "sleep 0.1"] for p in (0, 40, 80, 120, 160, 200, 240, 255)), []))
+        time.sleep(1.5)
+        f1 = (self.fader(rs), self.fader(other))
+        self.send_midi("rytm", sum(([rep(p, 6), "sleep 0.1"] for p in (255, 200, 128, 60)), []))
+        time.sleep(1.5)
+        f2 = (self.fader(rs), self.fader(other))
+        want1 = 16383 if mode == "always" else 0
+        want2 = 60 * 16383 // 255 if mode in ("always", "muted") else want1
+        self.summary.setdefault("qperf", []).append(dict(why=why, rytm_slot=rs, mode=mode, before=f0, unmuted=f1, muted=f2))
+        ok0 = f0[0] is not None and f0[1] is not None and f0[0][0] == 0 and f0[1][0] == 0 and f0[1][1] == 0
+        self.check(f"qperf: both faders read 0 before the knob {why}", ok0, f"(rytm slot {rs}: {f0[0]}, other: {f0[1]})")
+        self.check(f"qperf {mode}: macros playing, Rytm slot {rs} fader {want1} {why}",
+                   f1[0] is not None and f1[0][0] == want1, f"(got {f1[0]})")
+        self.check(f"qperf {mode}: macros muted, Rytm slot {rs} fader {want2} {why}",
+                   f2[0] is not None and f2[0][0] == want2, f"(got {f2[0]})")
+        self.check(f"qperf: slot {other}'s fader stays 0 {why}",
+                   f1[1] is not None and f2[1] is not None and f1[1][0] == 0 and f2[1][0] == 0 and f2[1][1] == 0,
+                   f"(after sweeps: {f1[1]}, {f2[1]})")
+
     def expect_slots(self, want, why):
         """--expect-slots: /status `slots` hold want[k] in slot k (None: empty), each held box asking its voices
         (--generic: boxes only, never voices)"""
@@ -298,6 +376,11 @@ def two_orders(first, second):
     name = f"{first}-{second}"
     st = Step(name, os.path.join(A.outdir, name, "card.img"), [first, second])
     subprocess.run([os.path.join(T, "mkcard.sh"), st.card], check=True, stdout=subprocess.DEVNULL)
+    if A.qperf and A.qperf != "none":   # the Rytm's saved QPERF FADER, read by the Pi (core/mod/learn.cpp "QP")
+        lt = os.path.join(st.d, "learn.txt"); open(lt, "w").write(f"#sidecar learn 1\nQP {A.qperf}\n")
+        env = dict(os.environ, MTOOLS_SKIP_CHECK="1")
+        subprocess.run(["mmd", "-i", st.card + "@@1M", "::/.rytm"], env=env, capture_output=True)
+        subprocess.run(["mcopy", "-o", "-i", st.card + "@@1M", lt, "::/.rytm/learn.txt"], env=env, check=True)
     try:
         st.plug(first); st.boot()
         st.expect_usb([first], f"with only the {first} plugged")
@@ -305,10 +388,12 @@ def two_orders(first, second):
         st.poll(GAP)
         st.plug(second); st.expect_usb([first, second], f"after the {second} is plugged second")
         st.poll(HOLD); st.expect_slots([first, second], f"after the {second} is plugged second")
+        st.qperf_check(f"after the {second} is plugged second")
         st.unplug(second); st.expect_usb([first], f"after the {second} is unplugged")
         st.poll(HOLD); st.expect_slots([first, None], f"after the {second} is unplugged")
         st.plug(second); st.expect_usb([first, second], f"after the {second} is plugged back")
         st.poll(HOLD); st.expect_slots([first, second], f"after the {second} is plugged back")
+        st.qperf_check(f"after the {second} is plugged back")
     finally:
         st.finish()
     return st
@@ -325,6 +410,7 @@ def again(pair="rytm-a4"):
         st.expect_usb([first, second], "with both plugged at boot")
         st.check("/status answers", st.web_up())
         st.poll(HOLD)
+        st.qperf_check("with both plugged at boot")
     finally:
         st.finish()
 

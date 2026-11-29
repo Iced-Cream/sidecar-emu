@@ -3,11 +3,15 @@ import os, socket, struct, sys, time, threading, math
 # usage: stublink.py [port|unix:PATH] [--hello ID]: listens on 127.0.0.1:port (default 7301), or on a unix socket at PATH
 # (run-sidecar.sh LINK=unix:PATH; a path per run lets runs share a host). ID is the box id the stub says hello with 6 s after the host connects
 # (sidecar-firmware core/device: 3 = Analog Four MKII, 2 = Digitakt; default 7, an id with no profile); 0 = no hello,
-# as a stock Rytm.
+# as a stock Rytm. --send FILE: each time FILE appears, its lines (hex MIDI bytes, one message a line) are sent to the host
+# as the box's MIDI in turn and FILE is removed (twobox-gate.py --qperf: a Sidecar Rytm mod's hello and knob reports).
 args = [a for a in sys.argv[1:]]
 hello_id = 7
 if '--hello' in args:
     i = args.index('--hello'); hello_id = int(args[i + 1]); del args[i:i + 2]
+send_file = None
+if '--send' in args:
+    i = args.index('--send'); send_file = args[i + 1]; del args[i:i + 2]
 where = args[0] if args else '7301'
 if where.startswith('unix:'):
     path = where[5:]
@@ -57,6 +61,14 @@ while True:
                 hel = bytes([0xf8, 0xf0, 0x7d, 0x52, 0x54, 0x4f, 0x01, hello_id >> 7, hello_id & 0x7f, 0x01, 0xf7, 0xfe])   # clock, the device hello, active sensing
                 c.sendall(b'M' + struct.pack('<H', 4) + hel[:4] + b'M' + struct.pack('<H', len(hel) - 4) + hel[4:])
                 print('sent hello', flush=True)
+            if send_file and os.path.exists(send_file):
+                lines = open(send_file).read().split('\n'); os.unlink(send_file)
+                for ln in lines:
+                    if not ln.strip(): continue
+                    if ln.startswith('sleep '): time.sleep(float(ln[6:])); continue
+                    m = bytes.fromhex(ln)
+                    c.sendall(b'M' + struct.pack('<H', len(m)) + m)
+                    print('sent', m.hex(), flush=True)
             if int(time.time() - t0) != int(time.time() - t0 - 0.01):
                 print('t=%d A=%d M=%d hello=%s' % (time.time() - t0, st['A'], st['M'], st['H']), flush=True)
     except OSError: print('host gone', flush=True)
