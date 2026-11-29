@@ -41,7 +41,8 @@ FAILs) and --expect-folders once it keeps per-box folders (with rytm2: the UIDS 
   Two Rytms: UIDS=c0ffee01,9f003fa2 ... --steps rytm-rytm2,rytm2-rytm,again:rytm-rytm2 --expect-folders
       (UIDS: the folder names the kernel makes from run-sidecar.sh's RYTM_UID / RYTM2_UID: the low 32 bits in hex, as
       a kernel that reads the vendor request big-endian, like the units, names them)
-Environment: QEMU, CPUS, HTTP_PORT (default: 18118 if free, else a free port) as run-sidecar.sh; ATTACH_GAP (default 20), HOLD (default 30:
+Environment: STUB_<BOX> (STUB_RYTM, STUB_A4, STUB_DT, STUB_RYTM2): more stublink.py options for that box's link, e.g.
+"--route 2:3"; QEMU, CPUS, HTTP_PORT (default: 18118 if free, else a free port) as run-sidecar.sh; ATTACH_GAP (default 20), HOLD (default 30:
 seconds between the events after the second attach), WEB_WAIT (default 300). Kills only the processes it started.
 """
 import argparse, fcntl, json, os, re, shutil, signal, socket, subprocess, sys, tempfile, time, urllib.request
@@ -109,8 +110,9 @@ class Step:
     def plug(self, box):
         n = sum(1 for e in self.summary["events"] if e[1] == "plug " + box) + 1
         f = open(os.path.join(self.d, f"stublink-{box}{n}.log"), "w")
+        extra = os.environ.get("STUB_" + box.upper(), "").split()   # e.g. STUB_A4="--route 2:3" (stublink.py's options)
         self.stubs[box] = subprocess.Popen([sys.executable, os.path.join(T, "stublink.py"), "unix:" + LINKS[box],
-                                            "--hello", str(BOX[box]["hello"])],
+                                            "--hello", str(BOX[box]["hello"])] + extra,
                                            stdout=f, stderr=subprocess.STDOUT, start_new_session=True)
         self.event("plug " + box)
 
