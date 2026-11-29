@@ -4,6 +4,8 @@
 # Environment (all optional):
 #   QEMU         qemu-system-aarch64 to run (default: build/ in the repo root)
 #   HTTP_PORT    host port forwarded to the engine's port 80 (default 18080)
+#   BRIDGE_PORT  host port forwarded to the engine's MIDI bridge, TCP 7330 (sidecar-firmware
+#                docs/pi-engine.md "Rytm MIDI bridge"); empty = not forwarded (default empty)
 #   LINK         host:port of analog-emu's --ob-link (or tools/stublink.py);
 #                empty = no usb-rytm (default 127.0.0.1:7301)
 #   GADGET_PORT  TCP port for the USB-C gadget's raw MIDI, one client at a time,
@@ -52,7 +54,7 @@ GADGET_PORT=${GADGET_PORT-7400}
 UART=${UART:-uart.log}
 args=(-M raspi4b -kernel "$K" -append "ip=10.0.2.15 netmask=255.255.255.0 $WORDS"
       -serial "file:$UART" -serial null -display none
-      -nic "user,model=bcm2838-genet,hostfwd=tcp:127.0.0.1:$HTTP_PORT-:80")
+      -nic "user,model=bcm2838-genet,hostfwd=tcp:127.0.0.1:$HTTP_PORT-:80${BRIDGE_PORT:+,hostfwd=tcp:127.0.0.1:$BRIDGE_PORT-:7330}")
 if [ "${WATCHDOG:-on}" = off ]; then
   args+=(-global bcm2835-powermgt.watchdog=off)
 fi
