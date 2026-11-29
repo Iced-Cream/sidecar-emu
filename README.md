@@ -165,6 +165,18 @@ its own `CPUS` (e.g. `0-1` and `2-3`).
   Digitakt 8). The A4's stub says hello with box id 3, the Digitakt's with
   2, the Rytm's none.
 
+- `sidecar/tools/rec-gate.py <kernel> <outdir>`: the generic engine's
+  recorder wiring (sidecar-firmware S8g, docs/recorder.md): a Rytm and an A4
+  on one Pi, each stub with its own tone on MAIN (1000 Hz, 500 Hz) and a
+  control socket (`stublink.py --freq HZ --ctl unix:PATH`: each line is MIDI
+  bytes in hex sent as the box's USB MIDI). It places the engine's gate
+  recorder in each box (`rectest=0`, `rectest=1` on `/cmd`), sends each box's
+  START and STOP on its own USB MIDI at different times, follows `/status`
+  `rec`, then reads each box's `rec/GATE/MAIN.wav` from its own card folder:
+  stereo 24-bit 48 kHz, sizes patched, the frames `/status` counted, the
+  length its box played (at most +20 %, at least a fifth: the emulator renders
+  slower than real time) and its own box's tone.
+
 Kernels, analog-emu cards and anything else built from instrument firmware
 stay out of this repository.
 
