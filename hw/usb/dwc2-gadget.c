@@ -12,7 +12,9 @@
  *   - it finds the first USB MIDI streaming interface with bulk endpoints
  *     and carries it to the chardev as a raw MIDI byte stream: bytes read
  *     from the chardev go to the gadget's MIDI OUT endpoint as USB MIDI
- *     event packets, and the gadget's MIDI IN packets come back as bytes.
+ *     event packets, and the gadget's MIDI IN packets come back as bytes,
+ *   - with gadget-netdev, it drives a CDC-NCM function as a computer's
+ *     network driver (dwc2-gadget-ncm.c).
  *
  * Every other endpoint (audio, interrupt) is enumerated but never polled:
  * the host sends no tokens to it. Only buffer DMA mode is modelled, which
@@ -97,6 +99,7 @@ enum {
     ST_CFG,
     ST_SETCFG,
     ST_SETIF,
+    ST_NCMIF,
     ST_RUN,
 };
 
@@ -249,6 +252,33 @@ static int gadget_in(DWC2State *s, int ep, uint8_t *d, unsigned max)
     return n;
 }
 
+bool dwc2_gadget_in_armed(DWC2State *s, int ep)
+{
+    DWC2Gadget *g = &s->gadget;
+
+    return ep > 0 && (R(D_DIEPCTL(ep)) & EPCTL_EPENA);
+}
+
+unsigned dwc2_gadget_out_room(DWC2State *s, int ep)
+{
+    DWC2Gadget *g = &s->gadget;
+
+    if (ep <= 0 || !(R(D_DOEPCTL(ep)) & EPCTL_EPENA)) {
+        return 0;
+    }
+    return R(D_DOEPTSIZ(ep)) & TSIZ_XFER_MASK;
+}
+
+int dwc2_gadget_ep_in(DWC2State *s, int ep, uint8_t *d, unsigned max)
+{
+    return gadget_in(s, ep, d, max);
+}
+
+unsigned dwc2_gadget_ep_out(DWC2State *s, int ep, const uint8_t *d, unsigned n)
+{
+    return gadget_out(s, ep, d, n, false);
+}
+
 /* ---------------------------------------------------------------------------
  * the built-in host: control transfers on EP0
  */
@@ -360,9 +390,10 @@ static void parse_config(DWC2Gadget *g)
 {
     const uint8_t *d = g->ctrl;
     unsigned len = MIN(g->ctrl_len, g->cfg_total), i = 0;
-    int cls = -1, sub = -1, ifn = -1, alt = -1;
+    int cls = -1, sub = -1, proto = -1, ifn = -1, alt = -1;
 
     g->midi_out = g->midi_in = -1;
+    dwc2_ncm_parse_reset(g);
     g->midi_iface = g->midi_alt = -1;
     g->cfg_value = len >= 6 ? d[5] : 1;
 
@@ -374,6 +405,7 @@ static void parse_config(DWC2Gadget *g)
             alt = p[3];
             cls = p[5];
             sub = p[6];
+            proto = p[7];
         } else if (p[1] == 5 && p[0] >= 7 && cls == 1 && sub == 3 &&
                    (p[3] & 3) == 2) {               /* bulk EP of MIDI */
             if (g->midi_iface < 0 ||
@@ -387,6 +419,7 @@ static void parse_config(DWC2Gadget *g)
                 }
             }
         }
+        dwc2_ncm_parse_desc(g, p, ifn, alt, cls, sub, proto);
         i += d[i];
     }
     if (g->midi_iface < 0) {
@@ -432,9 +465,16 @@ static void host_enumerate(DWC2State *s)
             g->step = ST_SETCFG;
             break;
         case ST_SETCFG:
-            g->step = g->midi_alt > 0 ? ST_SETIF : ST_RUN;
+            g->step = g->midi_alt > 0 ? ST_SETIF
+                    : dwc2_ncm_wanted(g) ? ST_NCMIF : ST_RUN;
             break;
         case ST_SETIF:
+            g->step = dwc2_ncm_wanted(g) ? ST_NCMIF : ST_RUN;
+            break;
+        case ST_NCMIF:
+            if (ok) {
+                dwc2_ncm_set_up(g);
+            }
             g->step = ST_RUN;
             break;
         }
@@ -466,6 +506,9 @@ static void host_enumerate(DWC2State *s)
         break;
     case ST_SETIF:
         ctrl_start(g, 0x01, 11, g->midi_alt, g->midi_iface, 0);
+        break;
+    case ST_NCMIF:
+        ctrl_start(g, 0x01, 11, 1, g->ncm_iface, 0);
         break;
     default:
         return;
@@ -564,6 +607,7 @@ static void link_down(DWC2Gadget *g)
     g->phase = PH_IDLE;
     g->step = ST_DEV64;
     g->midi_out = g->midi_in = -1;
+    dwc2_ncm_link_down(g);
 }
 
 static void gadget_poll(void *opaque)
@@ -615,6 +659,7 @@ static void gadget_poll(void *opaque)
                 host_enumerate(s);
             } else {
                 host_midi(s);
+                dwc2_ncm_poll(s);
             }
             break;
         }
@@ -799,6 +844,7 @@ void dwc2_gadget_realize(DWC2State *s, Error **errp)
     g->evq = g_malloc0(DWC2_GADGET_EVQ);
     g->tx = g_byte_array_new();
     g->timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, gadget_poll, s);
+    dwc2_ncm_realize(s);
     link_down(g);
     qemu_chr_fe_set_handlers(&g->chr, gadget_can_read, gadget_read,
                              gadget_event, NULL, s, NULL, true);

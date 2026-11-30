@@ -13,6 +13,14 @@
 #                With TEENSY, A4_LINK or DT_LINK set, a high-speed usb-hub goes on the VL805's USB 2
 #                port (as the Pi 4's on-board hub) with usb-rytm on its port 1
 #                and usb-teensy on its port 2 (usb-a4 on port 3, usb-digitakt on port 4)
+#   NCM_HTTP_PORT host port forwarded to the engine's port 80 over the USB-C
+#                network (CDC-NCM): the gadget's built-in host then acts as a
+#                computer whose NCM driver takes the link (hw/usb/dwc2-gadget-ncm.c),
+#                on a user-mode network 172.31.77.0/24 (the computer 172.31.77.2,
+#                the Pi 172.31.77.1, sidecar-firmware docs/usb-network.md); needs
+#                GADGET_PORT. Empty = no NCM driver: the function is enumerated,
+#                its data interface stays at alt 0 (default empty)
+#   NCM_IP       the Pi's address on it (default 172.31.77.1, as the engine's usbip=)
 #   TEENSY       host:port of sidecar/tools/teensystub.py (the computer behind
 #                the relay); empty = no usb-teensy (default empty). TEENSY=none
 #                plugs usb-teensy with no computer behind it
@@ -61,6 +69,12 @@ fi
 if [ -n "$GADGET_PORT" ]; then
   args+=(-chardev "socket,id=gm,host=127.0.0.1,port=$GADGET_PORT,server=on,wait=off"
          -global dwc2-usb.gadget-chardev=gm)
+fi
+if [ -n "${NCM_HTTP_PORT:-}" ]; then
+  [ -n "$GADGET_PORT" ] || { echo "NCM_HTTP_PORT needs GADGET_PORT" >&2; exit 2; }
+  NCM_IP=${NCM_IP:-172.31.77.1}
+  args+=(-netdev "user,id=ncm,net=${NCM_IP%.*}.0/24,host=${NCM_IP%.*}.2,dhcpstart=${NCM_IP%.*}.100,hostfwd=tcp:127.0.0.1:$NCM_HTTP_PORT-$NCM_IP:80"
+         -global dwc2-usb.gadget-netdev=ncm)
 fi
 if [ -n "${CARD:-}" ]; then
   args+=(-drive "if=sd,format=raw,file=$CARD")
