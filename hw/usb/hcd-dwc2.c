@@ -1464,6 +1464,8 @@ const VMStateDescription vmstate_dwc2_state = {
 static const Property dwc2_usb_properties[] = {
     DEFINE_PROP_UINT32("usb_version", DWC2State, usb_version, 2),
     DEFINE_PROP_CHR("gadget-chardev", DWC2State, gadget.chr),
+    DEFINE_PROP_NETDEV("gadget-netdev", DWC2State, gadget.ncm_conf.peers),
+    DEFINE_PROP_MACADDR("gadget-ncm-mac", DWC2State, gadget.ncm_conf.macaddr),
     DEFINE_PROP_UINT32("gadget-out-rate", DWC2State, gadget.out_rate, 128000),
 };
 
