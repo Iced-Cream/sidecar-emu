@@ -24,7 +24,8 @@ Order, each step proving what the next one needs:
   sidecar/tools/rec-gate.py KERNEL OUTDIR
 Environment: QEMU, CPUS as run-sidecar.sh; HTTP_PORT (default 18128 if free, else a free port); WEB_WAIT (default 300);
 RYTM_SECS / A4_SECS (default 8 / 16: each box's START-to-STOP time, the A4's START 1 s after the Rytm's); DONE_WAIT
-(default 180: seconds for both takes to reach the card after the last STOP; the emulated card writes slowly). Several runs can share a host with their own OUTDIR and CPUS. Kills only what it started.
+(default 180: seconds for both takes to reach the card after the last STOP; the emulated card writes slowly); HOLD_S
+(default 60: how long a STOP may wait past its schedule for a look at /status that shows the overlap it proves). Several runs can share a host with their own OUTDIR and CPUS. Kills only what it started.
 """
 import json, os, re, shutil, signal, socket, struct, subprocess, sys, tempfile, threading, time, urllib.parse, urllib.request
 
@@ -38,6 +39,7 @@ KERNEL, OUT = os.path.abspath(sys.argv[1]), os.path.abspath(sys.argv[2])
 WEB_WAIT = float(os.environ.get("WEB_WAIT", "300"))
 SECS = {"rytm": float(os.environ.get("RYTM_SECS", "8")), "a4": float(os.environ.get("A4_SECS", "16"))}
 DONE_WAIT = float(os.environ.get("DONE_WAIT", "180"))
+HOLD_S = float(os.environ.get("HOLD_S", "60"))
 BOX = {"rytm": dict(hello=0, env="LINK", folder="/.rytm", freq=1000.0, slot=0),
        "a4": dict(hello=3, env="A4_LINK", folder="/.a4", freq=500.0, slot=1)}
 os.makedirs(OUT, exist_ok=True)
@@ -127,8 +129,11 @@ def wav_info(path):
 
 def tone(left):
     """the tone's frequency inside the stretches that are not silence (a lost frame is written as silence; 16 zero frames
-    in a row are a gap, as a tone's own samples touch 0 at its crossings), each stretch at least 10 ms: counting across
-    a gap would add a crossing at each join"""
+    in a row are a gap, as a tone's own samples touch 0 at its crossings), each stretch at least 10 ms; from the median
+    time between two upward zero crossings in a stretch (each crossing placed between its two samples). The median, not
+    a count of crossings: a host that runs QEMU slower than real time fills usb-rytm's ring of the stub's frames, which
+    then keeps the newest (dev-rytm.c), so the tone the box sends has joins with no silence in them; a count over a
+    stretch runs high by every frame cut out (530 Hz for 500 seen so), while a join moves only the one period it falls in"""
     runs, i0, zeros = [], None, 0
     for i, v in enumerate(left + [0] * 16):
         if v != 0:
@@ -140,13 +145,21 @@ def tone(left):
             if zeros == 16:
                 runs.append((i0, i - 15)); i0 = None
     loud = sum(b - a for a, b in runs)
-    ups = frames = 0
+    periods = []
     for a, b in runs:
         if b - a >= 480:
-            run = left[a:b]
-            ups += sum(1 for x, y in zip(run, run[1:]) if x < 0 <= y)
-            frames += b - a
-    return (ups * 48000.0 / frames if frames >= 4800 else 0.0), loud
+            prev = None
+            for i in range(a, b - 1):
+                x, y = left[i], left[i + 1]
+                if x < 0 <= y:
+                    at = i + (-x) / float(y - x)
+                    if prev is not None:
+                        periods.append(at - prev)
+                    prev = at
+    if len(periods) < 50:
+        return 0.0, loud
+    periods.sort()
+    return 48000.0 / periods[len(periods) // 2], loud
 
 
 def main():
@@ -207,12 +220,26 @@ def main():
                 halt.wait(0.5)
         th = threading.Thread(target=poller, daemon=True); th.start()
         start, stop = {}, {}
+        def rec_both(v):
+            return any(x[1] == 2 for x in v["rytm"]) and any(x[1] == 2 for x in v["a4"])
+
+        def rytm_ended(v):
+            return any(x[1] in (3, 4) for x in v["rytm"]) and any(x[1] == 2 for x in v["a4"])
+
+        def hold(until, since, cond):
+            """to the schedule's time, then on (at most HOLD_S more) until a look at /status taken after since shows
+            cond: on a loaded host one /status can take seconds, and a fixed schedule then saw no overlap (3 looks in
+            27 s). Each box's own START-to-STOP time is what the WAV is judged against, so a longer take is fine"""
+            time.sleep(max(0.0, until - time.time()))
+            end = time.time() + HOLD_S
+            while time.time() < end and not any(t >= since and cond(v) for t, v in list(seen)):
+                time.sleep(0.2)
         check("the Rytm's START sent", midi("rytm", "fa")); start["rytm"] = time.time()
         time.sleep(1)
         check("the A4's START sent", midi("a4", "fa")); start["a4"] = time.time()
-        time.sleep(max(0.0, start["rytm"] + SECS["rytm"] - time.time()))
+        hold(start["rytm"] + SECS["rytm"], start["a4"], rec_both)
         check("the Rytm's STOP sent", midi("rytm", "fc")); stop["rytm"] = time.time()
-        time.sleep(max(0.0, start["a4"] + SECS["a4"] - time.time()))
+        hold(start["a4"] + SECS["a4"], stop["rytm"], rytm_ended)
         check("the A4's STOP sent", midi("a4", "fc")); stop["a4"] = time.time()
         time.sleep(3)
         halt.set(); th.join(10)
