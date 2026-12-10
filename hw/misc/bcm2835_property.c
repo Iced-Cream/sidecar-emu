@@ -18,10 +18,51 @@
 #include "qemu/module.h"
 #include "trace.h"
 #include "hw/arm/raspi_platform.h"
+#include "hw/pci/pci.h"
+#include "hw/pci/pci_device.h"
+#include "qemu/error-report.h"
 
 #define VCHI_BUSADDR_SIZE       sizeof(uint32_t)
 
 /* https://github.com/raspberrypi/firmware/wiki/Mailbox-property-interface */
+
+/*
+ * RPI_FWREQ_NOTIFY_XHCI_RESET: on the board the VPU firmware reloads the
+ * VL805's firmware after the guest has reset the chip with PCIe PERST# (at
+ * boot, and when a driver restarts the controller). The BCM2838 PCIe model
+ * has no PERST#, so the notice stands for it here: the VL805 model (PCIe bus
+ * 1, slot 0, function 0) gets a PCI function reset (config space and the
+ * xHCI back to power-on; the guest enables the device again). The value is
+ * the device address, bus << 20 | slot << 15 | func << 12. Returns the
+ * response length: 4 when taken, 0 (the guest reads a failure) for another
+ * address.
+ */
+static uint32_t bcm2835_property_xhci_resets;
+
+static size_t bcm2835_property_notify_xhci_reset(uint32_t addr)
+{
+    const uint32_t want = 1u << 20 | 0u << 15 | 0u << 12;
+    Object *obj;
+
+    if (addr != want) {
+        error_report("bcm2835-property: NOTIFY_XHCI_RESET for 0x%08" PRIx32
+                     " (bus %u slot %u func %u), not the VL805 (0x%08" PRIx32
+                     "): not taken", addr, addr >> 20, (addr >> 15) & 0x1f,
+                     (addr >> 12) & 7, want);
+        return 0;
+    }
+    obj = object_resolve_path_type("", "vl805", NULL);
+    if (!obj) {
+        info_report("bcm2835-property: NOTIFY_XHCI_RESET (bus 1 slot 0 func 0):"
+                    " no VL805 model on the bus, nothing reset");
+        return 4;
+    }
+    pci_device_reset(PCI_DEVICE(obj));
+    info_report("bcm2835-property: NOTIFY_XHCI_RESET (bus 1 slot 0 func 0):"
+                " VL805 model reset, as after PERST# (%" PRIu32 " since start)",
+                ++bcm2835_property_xhci_resets);
+    return 4;
+}
 
 static void bcm2835_property_mbox_push(BCM2835PropertyState *s, uint32_t value)
 {
@@ -329,8 +370,8 @@ static void bcm2835_property_mbox_push(BCM2835PropertyState *s, uint32_t value)
             break;
 
         case RPI_FWREQ_NOTIFY_XHCI_RESET:
-            /* The VL805 model needs no firmware load after its reset */
-            resplen = 0;
+            resplen = bcm2835_property_notify_xhci_reset(
+                ldl_le_phys(&s->dma_as, value + 12));
             break;
 
         case RPI_FWREQ_GET_THROTTLED:
